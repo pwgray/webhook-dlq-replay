@@ -218,6 +218,7 @@ export class DestinationsService {
           `
           UPDATE event_deliveries
           SET state = 'REPLAY_QUEUED',
+              replay_batch_id = NULL,
               next_attempt_at = now(),
               locked_until = NULL,
               locked_by = NULL,

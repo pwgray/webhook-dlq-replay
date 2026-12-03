@@ -47,6 +47,7 @@ export class ReplayService {
       `
       UPDATE event_deliveries
       SET state = 'REPLAY_QUEUED',
+          replay_batch_id = NULL,
           next_attempt_at = now(),
           locked_until = NULL,
           locked_by = NULL,
@@ -139,21 +140,31 @@ export class ReplayService {
       );
       const batchId = batchRes.rows[0].id;
 
+      const batchParamIndex = idx++;
+      params.push(batchId);
+
       const updatedRes = await client.query<{ id: string }>(
         `
-        WITH candidates AS (
-          SELECT
-            d.id,
-            ROW_NUMBER() OVER (ORDER BY d.dead_lettered_at ASC NULLS LAST, d.id ASC) - 1 AS seq_idx
+        WITH locked AS (
+          -- Postgres forbids FOR UPDATE alongside window functions, so lock first...
+          SELECT d.id, d.dead_lettered_at
           FROM event_deliveries d
           JOIN webhook_events e ON e.id = d.event_id
           WHERE ${whereClause}
           ORDER BY d.dead_lettered_at ASC NULLS LAST, d.id ASC
           LIMIT $${limitParamIndex}
           FOR UPDATE OF d SKIP LOCKED
+        ),
+        candidates AS (
+          -- ...then number the locked rows to compute each one's pacing offset.
+          SELECT
+            id,
+            ROW_NUMBER() OVER (ORDER BY dead_lettered_at ASC NULLS LAST, id ASC) - 1 AS seq_idx
+          FROM locked
         )
         UPDATE event_deliveries d
         SET state = 'REPLAY_QUEUED',
+            replay_batch_id = $${batchParamIndex},
             next_attempt_at = now() + ((c.seq_idx * $${paceParamIndex}::bigint) * interval '1 millisecond'),
             locked_until = NULL,
             locked_by = NULL,
