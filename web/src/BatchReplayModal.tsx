@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type {
   BatchReplayPayload,
   BatchReplayResponse,
@@ -34,6 +34,8 @@ export const BatchReplayModal: React.FC<BatchReplayModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [batchStatus, setBatchStatus] = useState<ReplayBatchStatus | null>(null);
   const [pollFailures, setPollFailures] = useState(0);
+  // Report each batch's completion exactly once, however often this component re-renders.
+  const reportedBatchId = useRef<string | null>(null);
 
   useEffect(() => {
     setBatchStatus(null);
@@ -48,7 +50,10 @@ export const BatchReplayModal: React.FC<BatchReplayModalProps> = ({
     if (!batchStatus) return;
     const phase = batchPhase(batchStatus);
     if (phase === "done") {
-      void onBatchComplete();
+      if (reportedBatchId.current !== batchStatus.batchId) {
+        reportedBatchId.current = batchStatus.batchId;
+        void onBatchComplete();
+      }
       return;
     }
     if (phase === "empty" || pollFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {

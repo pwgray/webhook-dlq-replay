@@ -13,6 +13,9 @@ import { ApiKeyService, extractBearerOrHeaderKey } from "./security/api-keys.ser
 import { WebhookDeliveryWorker } from "./workers/worker";
 import { CircuitBreakerRecoveryJob } from "./workers/circuit-recovery.job";
 import { MaintenanceJob } from "./workers/maintenance.job";
+import fs from "node:fs";
+import path from "node:path";
+import fastifyStatic from "@fastify/static";
 import { SecretBox } from "./security/secret-box";
 import { apiKeysRoutes } from "./api/api-keys.routes";
 import { ingestSourcesRoutes } from "./api/ingest-sources.routes";
@@ -28,6 +31,8 @@ export interface AppConfig {
   secretBox: SecretBox;
   /** Request logging; on by default, off in tests. */
   logger?: boolean;
+  /** Built web UI (web/dist) to serve at "/". Null or missing: API only. */
+  webDistDir?: string | null;
 }
 
 export function loadConfig(): AppConfig {
@@ -46,6 +51,7 @@ export function loadConfig(): AppConfig {
   }
 
   return {
+    webDistDir: process.env.WEB_DIST_DIR ?? path.resolve(__dirname, "../web/dist"),
     port: Number(process.env.PORT ?? 3000),
     host: process.env.HOST ?? "0.0.0.0",
     databaseUrl,
@@ -99,6 +105,13 @@ export async function buildServer(pool: Pool, config: AppConfig): Promise<Fastif
     await authedScope.register(apiKeysRoutes, { apiKeyService });
     await authedScope.register(ingestSourcesRoutes, { ingestSourcesService });
   });
+
+  // Serve the DLQ console from the same origin as the API, so the browser needs no CORS and
+  // the UI calls /v1/... directly. Skipped when the UI hasn't been built.
+  const webDir = config.webDistDir;
+  if (webDir && fs.existsSync(path.join(webDir, "index.html"))) {
+    await fastify.register(fastifyStatic, { root: webDir, prefix: "/", index: ["index.html"] });
+  }
 
   fastify.get("/healthz", async (_request, reply) => {
     await pool.query("SELECT 1");

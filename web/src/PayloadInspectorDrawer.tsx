@@ -59,10 +59,13 @@ export const PayloadInspectorDrawer: React.FC<PayloadInspectorDrawerProps> = ({
   const handleReplay = async () => {
     if (!detail) return;
     setReplaying(true);
+    setError(null);
     try {
       await onReplayDelivery(detail.deliveryId);
       const refreshed = await loadDetail(detail.eventId, detail.deliveryId);
       setDetail(refreshed);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Replay failed");
     } finally {
       setReplaying(false);
     }
@@ -120,7 +123,7 @@ export const PayloadInspectorDrawer: React.FC<PayloadInspectorDrawerProps> = ({
 
       <div className="inspector-body">
         {loading && <p>Loading event details...</p>}
-        {error && <div role="alert">{error}</div>}
+        {error && <div role="alert" className="dlq-error">{error}</div>}
 
         {!loading && detail && activeTab === "payload" && (
           <pre className="code-block">
