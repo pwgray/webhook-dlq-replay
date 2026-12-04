@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import {
   createDlqClient,
   useDlqEvents,
@@ -22,6 +22,7 @@ export const DlqConsolePage: React.FC<{ apiBaseUrl: string; apiKey: string }> = 
   });
 
   const { items, totalEstimate, loading, error, refresh } = useDlqEvents(client, filters);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const toggleSelect = (deliveryId: string) => {
     setSelectedIds((prev) =>
@@ -35,14 +36,53 @@ export const DlqConsolePage: React.FC<{ apiBaseUrl: string; apiKey: string }> = 
     setSelectedIds(allSelected ? [] : visibleIds);
   };
 
-  const handleReplaySingle = async (deliveryId: string) => {
-    await client.replaySingle(deliveryId);
-    setSelectedIds((prev) => prev.filter((id) => id !== deliveryId));
+  // Throws on failure; each caller decides how to show the error.
+  const replayDelivery = useCallback(
+    async (deliveryId: string) => {
+      await client.replaySingle(deliveryId);
+      setSelectedIds((prev) => prev.filter((id) => id !== deliveryId));
+      await refresh();
+    },
+    [client, refresh]
+  );
+
+  const replayFromTable = useCallback(
+    async (deliveryId: string) => {
+      setActionError(null);
+      try {
+        await replayDelivery(deliveryId);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : "Replay failed");
+      }
+    },
+    [replayDelivery]
+  );
+
+  // Stable callbacks: the drawer and modal run effects keyed on these, so new functions on
+  // every render made them refetch, and made a finished batch refresh the list in a loop.
+  const loadDetail = useCallback(
+    (eventId: string, deliveryId: string) => client.getEventDetail(eventId, deliveryId),
+    [client]
+  );
+  const submitBatch = useCallback(
+    (payload: Parameters<typeof client.replayBatch>[0]) => client.replayBatch(payload),
+    [client]
+  );
+  const pollBatch = useCallback((batchId: string) => client.getBatchStatus(batchId), [client]);
+  const onBatchComplete = useCallback(async () => {
+    setSelectedIds([]);
     await refresh();
-  };
+  }, [refresh]);
+  const closeInspector = useCallback(() => setInspected(null), []);
+  const closeBatchModal = useCallback(() => setBatchModal((prev) => ({ ...prev, open: false })), []);
 
   return (
     <main className="dlq-console">
+      {actionError && (
+        <div role="alert" className="dlq-error">
+          {actionError}
+        </div>
+      )}
       <DlqTriageTable
         items={items}
         totalEstimate={totalEstimate}
@@ -57,16 +97,16 @@ export const DlqConsolePage: React.FC<{ apiBaseUrl: string; apiKey: string }> = 
         onToggleSelect={toggleSelect}
         onToggleSelectAll={toggleSelectAll}
         onInspectEvent={(eventId, deliveryId) => setInspected({ eventId, deliveryId })}
-        onReplaySingle={handleReplaySingle}
+        onReplaySingle={replayFromTable}
         onOpenBatchModal={(mode) => setBatchModal({ open: true, mode })}
       />
 
       <PayloadInspectorDrawer
         eventId={inspected?.eventId ?? null}
         deliveryId={inspected?.deliveryId ?? null}
-        loadDetail={(eventId, deliveryId) => client.getEventDetail(eventId, deliveryId)}
-        onClose={() => setInspected(null)}
-        onReplayDelivery={handleReplaySingle}
+        loadDetail={loadDetail}
+        onClose={closeInspector}
+        onReplayDelivery={replayDelivery}
       />
 
       <BatchReplayModal
@@ -74,13 +114,10 @@ export const DlqConsolePage: React.FC<{ apiBaseUrl: string; apiKey: string }> = 
         mode={batchModal.mode}
         selectedIds={selectedIds}
         filters={filters}
-        onClose={() => setBatchModal((prev) => ({ ...prev, open: false }))}
-        onSubmitBatch={(payload) => client.replayBatch(payload)}
-        onPollBatch={(batchId) => client.getBatchStatus(batchId)}
-        onBatchComplete={async () => {
-          setSelectedIds([]);
-          await refresh();
-        }}
+        onClose={closeBatchModal}
+        onSubmitBatch={submitBatch}
+        onPollBatch={pollBatch}
+        onBatchComplete={onBatchComplete}
       />
     </main>
   );

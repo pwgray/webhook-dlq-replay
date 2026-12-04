@@ -138,7 +138,10 @@ export const DlqTriageTable: React.FC<DlqTriageTableProps> = ({
                       <span className="status-badge">
                         {item.lastHttpStatus ? `HTTP ${item.lastHttpStatus}` : "Error"}
                       </span>
-                      <span className="error-snippet">{item.lastError ?? "Timeout / failed"}</span>
+                      {/* Skip the text when it just repeats the badge ("HTTP 503"). */}
+                      {item.lastError !== `HTTP ${item.lastHttpStatus}` && (
+                        <span className="error-snippet">{item.lastError ?? "Timeout / failed"}</span>
+                      )}
                     </td>
                     <td>{item.attemptCount}</td>
                     <td>

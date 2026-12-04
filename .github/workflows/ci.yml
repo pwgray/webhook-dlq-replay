@@ -48,6 +48,24 @@ jobs:
       - run: npm run build
       - run: npm test
 
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -59,3 +77,4 @@ jobs:
         run: |
           docker run --rm --entrypoint node webhook-dlq-replay:ci -e "require('/app/dist/server.js'); console.log('ok')"
           docker run --rm --entrypoint sh webhook-dlq-replay:ci -c 'test "$NODE_ENV" = production && test "$(id -un)" = appuser && test ! -e node_modules/typescript'
+          docker run --rm --entrypoint sh webhook-dlq-replay:ci -c 'test -f web/dist/index.html && ls web/dist/assets/*.js >/dev/null'
