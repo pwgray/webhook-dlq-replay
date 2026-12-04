@@ -1,4 +1,7 @@
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
+
+/** Wait this long after the last keystroke before filtering (one request, not one per key). */
+export const FILTER_DEBOUNCE_MS = 300;
 import type { DlqDeliveryItem, DlqFilters } from "./useDlqApi";
 
 interface DlqTriageTableProps {
@@ -31,6 +34,21 @@ export const DlqTriageTable: React.FC<DlqTriageTableProps> = ({
   onOpenBatchModal,
 }) => {
   const [replayingId, setReplayingId] = useState<string | null>(null);
+  // What's in the box. The table only owns this filter, so no syncing back from props.
+  const [eventTypeDraft, setEventTypeDraft] = useState(filters.eventType ?? "");
+
+  const commitEventType = useCallback(
+    (value: string) => {
+      const next = value || undefined;
+      if (next !== filters.eventType) onFiltersChange({ ...filters, eventType: next });
+    },
+    [filters, onFiltersChange]
+  );
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => commitEventType(eventTypeDraft), FILTER_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [eventTypeDraft, commitEventType]);
 
   const allChecked = items.length > 0 && items.every((i) => selectedIds.includes(i.deliveryId));
 
@@ -50,10 +68,11 @@ export const DlqTriageTable: React.FC<DlqTriageTableProps> = ({
           <input
             type="text"
             placeholder="Filter event type (e.g. invoice.payment_failed)"
-            value={filters.eventType ?? ""}
-            onChange={(e) =>
-              onFiltersChange({ ...filters, eventType: e.target.value || undefined })
-            }
+            value={eventTypeDraft}
+            onChange={(e) => setEventTypeDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commitEventType(eventTypeDraft);
+            }}
           />
           <select
             value={filters.lastHttpStatus ?? ""}
@@ -79,7 +98,14 @@ export const DlqTriageTable: React.FC<DlqTriageTableProps> = ({
               Replay Selected ({selectedIds.length})
             </button>
           )}
-          <button type="button" onClick={() => onOpenBatchModal("filtered")}>
+          <button
+            type="button"
+            onClick={() => {
+              // Apply what's typed now, so the batch matches the box even mid-debounce.
+              commitEventType(eventTypeDraft);
+              onOpenBatchModal("filtered");
+            }}
+          >
             Batch Replay Matching Filter
           </button>
         </div>
