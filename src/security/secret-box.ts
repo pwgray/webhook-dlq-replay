@@ -14,60 +14,122 @@ export class SecretDecryptionError extends Error {
   }
 }
 
+interface EncryptionKey {
+  /** Short fingerprint stored with each value so the right key can be found on read. */
+  id: string;
+  bytes: Buffer;
+}
+
+function parseKey(base64Key: string, envName: string): EncryptionKey {
+  const bytes = Buffer.from(base64Key.trim(), "base64");
+  if (bytes.length !== 32) {
+    throw new Error(`${envName} must be 32 bytes, base64-encoded (openssl rand -base64 32).`);
+  }
+  const id = crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 8);
+  return { id, bytes };
+}
+
 /**
  * Encrypts signing secrets at rest with AES-256-GCM.
  *
- * Stored format: `enc:v1:<base64(iv | authTag | ciphertext)>`. Values without the prefix are
- * treated as legacy plaintext and returned as-is, so existing rows keep working until
- * `npm run encrypt-secrets` converts them.
+ * Stored format: `enc:v1:<keyId>:<base64(iv | authTag | ciphertext)>`, where keyId is a short
+ * fingerprint of the key. Values without the prefix are legacy plaintext and returned as-is.
+ *
+ * Key rotation: new values are always sealed with the current key; values sealed with any
+ * previous key can still be read. `npm run encrypt-secrets` re-seals everything with the
+ * current key, after which the previous keys can be removed.
  */
 export class SecretBox {
-  private constructor(private readonly key: Buffer | null) {}
+  private readonly byId: Map<string, EncryptionKey>;
+
+  private constructor(
+    private readonly current: EncryptionKey | null,
+    previous: EncryptionKey[] = []
+  ) {
+    this.byId = new Map([...previous, ...(current ? [current] : [])].map((k) => [k.id, k]));
+  }
 
   /** A box that stores new secrets in plaintext (development and tests only). */
   static plaintext(): SecretBox {
     return new SecretBox(null);
   }
 
-  /** `base64Key` must decode to exactly 32 bytes (e.g. `openssl rand -base64 32`). */
-  static fromBase64Key(base64Key: string): SecretBox {
-    const key = Buffer.from(base64Key.trim(), "base64");
-    if (key.length !== 32) {
-      throw new Error("SECRETS_ENCRYPTION_KEY must be 32 bytes, base64-encoded (openssl rand -base64 32).");
-    }
-    return new SecretBox(key);
+  /** Keys must decode to exactly 32 bytes (e.g. `openssl rand -base64 32`). */
+  static fromBase64Keys(currentKey: string, previousKeys: string[] = []): SecretBox {
+    return new SecretBox(
+      parseKey(currentKey, "SECRETS_ENCRYPTION_KEY"),
+      previousKeys.map((k) => parseKey(k, "SECRETS_ENCRYPTION_PREVIOUS_KEYS"))
+    );
   }
 
+  static fromBase64Key(currentKey: string): SecretBox {
+    return SecretBox.fromBase64Keys(currentKey);
+  }
+
+  /**
+   * SECRETS_ENCRYPTION_KEY: the key new values are sealed with.
+   * SECRETS_ENCRYPTION_PREVIOUS_KEYS: comma-separated older keys, used only to read values
+   * that haven't been re-sealed yet during a rotation.
+   */
   static fromEnv(env: NodeJS.ProcessEnv = process.env): SecretBox {
-    const raw = env.SECRETS_ENCRYPTION_KEY;
-    return raw ? SecretBox.fromBase64Key(raw) : SecretBox.plaintext();
+    const current = env.SECRETS_ENCRYPTION_KEY?.trim();
+    const previous = (env.SECRETS_ENCRYPTION_PREVIOUS_KEYS ?? "")
+      .split(",")
+      .map((k) => k.trim())
+      .filter(Boolean);
+    if (!current) {
+      if (previous.length > 0) {
+        throw new Error("SECRETS_ENCRYPTION_PREVIOUS_KEYS is set but SECRETS_ENCRYPTION_KEY is not.");
+      }
+      return SecretBox.plaintext();
+    }
+    return SecretBox.fromBase64Keys(current, previous);
   }
 
   get encrypts(): boolean {
-    return this.key !== null;
+    return this.current !== null;
+  }
+
+  /** Fingerprint of the current key, or null when not encrypting. */
+  get currentKeyId(): string | null {
+    return this.current?.id ?? null;
   }
 
   static isSealed(stored: string): boolean {
     return stored.startsWith(PREFIX);
   }
 
+  /** True when a stored value is plaintext or sealed with a key other than the current one. */
+  needsReseal(stored: string): boolean {
+    if (!this.current) return false;
+    return !stored.startsWith(`${PREFIX}${this.current.id}:`);
+  }
+
   seal(plaintext: string, purpose: SecretPurpose): string {
-    if (!this.key) return plaintext;
+    if (!this.current) return plaintext;
     const iv = crypto.randomBytes(IV_BYTES);
-    const cipher = crypto.createCipheriv("aes-256-gcm", this.key, iv);
+    const cipher = crypto.createCipheriv("aes-256-gcm", this.current.bytes, iv);
     cipher.setAAD(Buffer.from(purpose, "utf8"));
     const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
-    return PREFIX + Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString("base64");
+    const packed = Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString("base64");
+    return `${PREFIX}${this.current.id}:${packed}`;
   }
 
   open(stored: string, purpose: SecretPurpose): string {
     if (!SecretBox.isSealed(stored)) return stored; // legacy plaintext
-    if (!this.key) {
+
+    const rest = stored.slice(PREFIX.length);
+    const sep = rest.indexOf(":");
+    if (sep < 0) throw new SecretDecryptionError("Encrypted secret is malformed.");
+    const keyId = rest.slice(0, sep);
+    const key = this.byId.get(keyId);
+    if (!key) {
       throw new SecretDecryptionError(
-        "Found an encrypted secret but SECRETS_ENCRYPTION_KEY is not set."
+        `Secret was encrypted with key ${keyId}, which is not in SECRETS_ENCRYPTION_KEY or SECRETS_ENCRYPTION_PREVIOUS_KEYS.`
       );
     }
-    const packed = Buffer.from(stored.slice(PREFIX.length), "base64");
+
+    const packed = Buffer.from(rest.slice(sep + 1), "base64");
     if (packed.length < IV_BYTES + TAG_BYTES) {
       throw new SecretDecryptionError("Encrypted secret is truncated.");
     }
@@ -75,14 +137,12 @@ export class SecretBox {
     const tag = packed.subarray(IV_BYTES, IV_BYTES + TAG_BYTES);
     const ciphertext = packed.subarray(IV_BYTES + TAG_BYTES);
     try {
-      const decipher = crypto.createDecipheriv("aes-256-gcm", this.key, iv);
+      const decipher = crypto.createDecipheriv("aes-256-gcm", key.bytes, iv);
       decipher.setAAD(Buffer.from(purpose, "utf8"));
       decipher.setAuthTag(tag);
       return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
     } catch {
-      throw new SecretDecryptionError(
-        "Could not decrypt secret: wrong SECRETS_ENCRYPTION_KEY, or the value was altered."
-      );
+      throw new SecretDecryptionError(`Could not decrypt secret with key ${keyId}: the value was altered.`);
     }
   }
 }

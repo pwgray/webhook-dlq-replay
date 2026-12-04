@@ -7,7 +7,7 @@ import { DestinationsService } from "../src/api/destinations.service";
 import { EventsService } from "../src/api/events.service";
 import { IngestService } from "../src/api/ingest.service";
 import { ReplayService } from "../src/api/replay.service";
-import { encryptExistingSecrets } from "../src/scripts/encrypt-secrets";
+import { countSecretsNeedingReseal, encryptExistingSecrets } from "../src/scripts/encrypt-secrets";
 import { SecretBox } from "../src/security/secret-box";
 import { CircuitBreakerRecoveryJob } from "../src/workers/circuit-recovery.job";
 import { WebhookDeliveryWorker } from "../src/workers/worker";
@@ -206,7 +206,8 @@ describe("medium-severity fixes (integration)", () => {
   });
 
   describe("secrets encrypted at rest", () => {
-    const box = SecretBox.fromBase64Key(crypto.randomBytes(32).toString("base64"));
+    const oldKeyBase64 = crypto.randomBytes(32).toString("base64");
+    const box = SecretBox.fromBase64Key(oldKeyBase64);
 
     it("stores destination secrets encrypted and still signs deliveries correctly", async () => {
       const fx = await seedWorkspaceFixture(pool, { targetUrl: `${baseUrl}/hooks/seed` });
@@ -219,7 +220,7 @@ describe("medium-severity fixes (integration)", () => {
       if (created === "SOURCE_NOT_FOUND") return;
 
       const stored = await pool.query(`SELECT hmac_secret FROM destinations WHERE id = $1`, [created.id]);
-      assert.match(stored.rows[0].hmac_secret, /^enc:v1:/);
+      assert.match(stored.rows[0].hmac_secret, /^enc:v1:[0-9a-f]{8}:/);
       assert.equal(stored.rows[0].hmac_secret.includes(created.hmacSecret), false);
 
       await pool.query(`DELETE FROM destinations WHERE id = $1`, [fx.destinationId]);
@@ -273,7 +274,7 @@ describe("medium-severity fixes (integration)", () => {
       });
 
       const src = await pool.query(`SELECT signing_secret FROM ingest_sources WHERE id = $1`, [fx.sourceId]);
-      assert.match(src.rows[0].signing_secret, /^enc:v1:/);
+      assert.match(src.rows[0].signing_secret, /^enc:v1:[0-9a-f]{8}:/);
 
       const body = Buffer.from('{"id":"evt_after_migration"}');
       const outcome = await new IngestService(pool, box).handleIngest("stripe-prod", body, {
@@ -284,6 +285,64 @@ describe("medium-severity fixes (integration)", () => {
       await worker(box).tick();
       const req = receiver.requests[0];
       assert.equal(verifyOutboundHmac(fx.hmacSecret, req.rawBody, req.headers["x-webhook-signature-256"]), true);
+    });
+
+    it("rotates to a new key with no downtime, then works with only the new key", async () => {
+      const oldBox = box;
+      const newKey = crypto.randomBytes(32).toString("base64");
+      // Step 1 of a rotation: deploy with the new key as current and the old one as previous.
+      const rotatingBox = SecretBox.fromBase64Keys(newKey, [oldKeyBase64]);
+      const newOnlyBox = SecretBox.fromBase64Key(newKey);
+
+      const fx = await seedWorkspaceFixture(pool, { targetUrl: `${baseUrl}/hooks/rot` });
+      await pool.query(`UPDATE ingest_sources SET provider = 'custom' WHERE id = $1`, [fx.sourceId]);
+      // Two extra destinations, so the batched re-encryption has more than one batch to do.
+      for (let i = 0; i < 2; i++) {
+        await pool.query(
+          `INSERT INTO destinations (workspace_id, ingest_source_id, target_url, hmac_secret, status)
+           VALUES ($1, $2, $3, $4, 'PAUSED')`,
+          [fx.workspaceId, fx.sourceId, `${baseUrl}/hooks/extra${i}`, `extra_secret_${i}_abcdef`]
+        );
+      }
+      await encryptExistingSecrets(pool, oldBox); // everything starts on the old key
+
+      // While rotating, the app still delivers and verifies with old-key values...
+      await insertQueuedEvent(pool, {
+        ...fx,
+        providerEventId: "evt_rot_1",
+        eventType: "order.created",
+        payload: { n: 1 },
+      });
+      await worker(rotatingBox).tick();
+      assert.equal(
+        verifyOutboundHmac(fx.hmacSecret, receiver.requests[0].rawBody, receiver.requests[0].headers["x-webhook-signature-256"]),
+        true
+      );
+
+      // Step 2: re-encrypt everything onto the new key (batch size 1 to exercise batching).
+      assert.deepEqual(await countSecretsNeedingReseal(pool, rotatingBox), {
+        "ingest_sources.signing_secret": 1,
+        "destinations.hmac_secret": 3,
+      });
+      assert.deepEqual(await encryptExistingSecrets(pool, rotatingBox, 1), {
+        "ingest_sources.signing_secret": 1,
+        "destinations.hmac_secret": 3,
+      });
+      assert.deepEqual(await countSecretsNeedingReseal(pool, rotatingBox), {
+        "ingest_sources.signing_secret": 0,
+        "destinations.hmac_secret": 0,
+      });
+
+      // Step 3: drop the old key. Ingest and delivery still work.
+      const body = Buffer.from('{"id":"evt_rot_2"}');
+      const outcome = await new IngestService(pool, newOnlyBox).handleIngest("stripe-prod", body, {
+        "x-webhook-signature-256": signCustom(INGEST_SECRET, body),
+      });
+      assert.equal(outcome.status, "accepted");
+      await worker(newOnlyBox).tick();
+      const last = receiver.requests[receiver.requests.length - 1];
+      assert.equal(last.rawBody, body.toString());
+      assert.equal(verifyOutboundHmac(fx.hmacSecret, last.rawBody, last.headers["x-webhook-signature-256"]), true);
     });
 
     it("refuses to run the migration without a key", async () => {

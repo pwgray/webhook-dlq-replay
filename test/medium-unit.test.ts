@@ -88,7 +88,7 @@ describe("SecretBox (fix: secrets stored in plain text)", () => {
 
   it("round-trips, and never stores the plaintext", () => {
     const sealed = box.seal("whsec_super_secret", "destinations.hmac_secret");
-    assert.match(sealed, /^enc:v1:/);
+    assert.match(sealed, /^enc:v1:[0-9a-f]{8}:/);
     assert.equal(sealed.includes("whsec_super_secret"), false);
     assert.equal(box.open(sealed, "destinations.hmac_secret"), "whsec_super_secret");
   });
@@ -99,9 +99,10 @@ describe("SecretBox (fix: secrets stored in plain text)", () => {
 
   it("rejects tampering, the wrong key, and use in the wrong column", () => {
     const sealed = box.seal("whsec_super_secret", "destinations.hmac_secret");
-    const bytes = Buffer.from(sealed.slice("enc:v1:".length), "base64");
+    const head = sealed.slice(0, sealed.lastIndexOf(":") + 1);
+    const bytes = Buffer.from(sealed.slice(head.length), "base64");
     bytes[bytes.length - 1] ^= 1;
-    const tampered = "enc:v1:" + bytes.toString("base64");
+    const tampered = head + bytes.toString("base64");
 
     assert.throws(() => box.open(tampered, "destinations.hmac_secret"), SecretDecryptionError);
     const otherKey = SecretBox.fromBase64Key(crypto.randomBytes(32).toString("base64"));
@@ -131,5 +132,56 @@ describe("SecretBox (fix: secrets stored in plain text)", () => {
     } finally {
       process.env = saved;
     }
+  });
+});
+
+describe("SecretBox key rotation", () => {
+  const oldKey = crypto.randomBytes(32).toString("base64");
+  const newKey = crypto.randomBytes(32).toString("base64");
+  const before = SecretBox.fromBase64Key(oldKey);
+  const during = SecretBox.fromBase64Keys(newKey, [oldKey]);
+  const afterRotation = SecretBox.fromBase64Key(newKey);
+
+  it("reads values sealed with a previous key, and seals new ones with the current key", () => {
+    const oldSealed = before.seal("whsec_rotate_me", "destinations.hmac_secret");
+    assert.equal(during.open(oldSealed, "destinations.hmac_secret"), "whsec_rotate_me");
+
+    const newSealed = during.seal("whsec_rotate_me", "destinations.hmac_secret");
+    assert.ok(newSealed.startsWith(`enc:v1:${during.currentKeyId}:`));
+    assert.equal(afterRotation.open(newSealed, "destinations.hmac_secret"), "whsec_rotate_me");
+  });
+
+  it("flags plaintext and old-key values for re-sealing, but not current-key values", () => {
+    assert.equal(during.needsReseal("plain"), true);
+    assert.equal(during.needsReseal(before.seal("x", "destinations.hmac_secret")), true);
+    assert.equal(during.needsReseal(during.seal("x", "destinations.hmac_secret")), false);
+    assert.equal(SecretBox.plaintext().needsReseal("plain"), false);
+  });
+
+  it("names the missing key when a value's key was dropped too early", () => {
+    const oldSealed = before.seal("x", "destinations.hmac_secret");
+    assert.throws(
+      () => afterRotation.open(oldSealed, "destinations.hmac_secret"),
+      (err: unknown) => err instanceof SecretDecryptionError && err.message.includes(before.currentKeyId!)
+    );
+  });
+
+  it("reads SECRETS_ENCRYPTION_PREVIOUS_KEYS as a comma-separated list", () => {
+    const third = crypto.randomBytes(32).toString("base64");
+    const box = SecretBox.fromEnv({
+      SECRETS_ENCRYPTION_KEY: newKey,
+      SECRETS_ENCRYPTION_PREVIOUS_KEYS: ` ${oldKey} , ${third} `,
+    });
+    const fromThird = SecretBox.fromBase64Key(third).seal("y", "ingest_sources.signing_secret");
+    assert.equal(box.open(fromThird, "ingest_sources.signing_secret"), "y");
+    assert.equal(box.currentKeyId, afterRotation.currentKeyId);
+  });
+
+  it("rejects previous keys without a current key, and malformed previous keys", () => {
+    assert.throws(() => SecretBox.fromEnv({ SECRETS_ENCRYPTION_PREVIOUS_KEYS: oldKey }), /SECRETS_ENCRYPTION_KEY is not/);
+    assert.throws(
+      () => SecretBox.fromEnv({ SECRETS_ENCRYPTION_KEY: newKey, SECRETS_ENCRYPTION_PREVIOUS_KEYS: "short" }),
+      /PREVIOUS_KEYS must be 32 bytes/
+    );
   });
 });
