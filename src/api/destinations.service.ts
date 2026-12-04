@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import { Pool } from "pg";
 import { assertSafeDestinationUrl, DestinationUrlError } from "../security/ssrf-guard";
+import { LEGACY_INGEST_DEAD_LETTER_PATTERN } from "../workers/circuit-recovery.job";
+import { SecretBox } from "../security/secret-box";
 
 export type DestinationStatus = "ACTIVE" | "PAUSED" | "CIRCUIT_OPEN";
 
@@ -47,7 +49,8 @@ export interface CreatedDestinationDto extends DestinationDto {
 export class DestinationsService {
   constructor(
     private readonly pool: Pool,
-    private readonly allowHttp = false
+    private readonly allowHttp = false,
+    private readonly secretBox: SecretBox = SecretBox.plaintext()
   ) {}
 
   /**
@@ -108,7 +111,7 @@ export class DestinationsService {
         input.workspaceId,
         input.ingestSourceId,
         input.targetUrl,
-        secret,
+        this.secretBox.seal(secret, "destinations.hmac_secret"),
         timeoutMs,
         maxRetries,
         backoffBaseSec,
@@ -140,7 +143,7 @@ export class DestinationsService {
       }
       if (input.hmacSecret !== undefined) {
         sets.push(`hmac_secret = $${idx++}`);
-        params.push(input.hmacSecret);
+        params.push(this.secretBox.seal(input.hmacSecret, "destinations.hmac_secret"));
       }
       if (input.timeoutMs !== undefined) {
         sets.push(`timeout_ms = $${idx++}`);
@@ -236,9 +239,9 @@ export class DestinationsService {
           WHERE destination_id = $1
             AND workspace_id = $2
             AND state = 'DEAD_LETTERED'
-            AND last_error LIKE 'Destination circuit_open%'
+            AND last_error LIKE $3
           `,
-          [input.destinationId, input.workspaceId]
+          [input.destinationId, input.workspaceId, LEGACY_INGEST_DEAD_LETTER_PATTERN]
         );
       }
 

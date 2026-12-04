@@ -70,7 +70,9 @@ export const ingestRoutes: FastifyPluginAsync<{ ingestService: IngestService }> 
             received: true,
             eventId: outcome.eventId,
             queued: outcome.queuedCount ?? 0,
-            deadLettered: outcome.deadLetteredCount ?? 0,
+            held: outcome.heldCount ?? 0,
+            deadLettered: 0, // kept for API compatibility; ingest no longer dead-letters
+
           });
       }
     }
