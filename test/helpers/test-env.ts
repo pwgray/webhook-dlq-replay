@@ -125,7 +125,8 @@ export async function applySchemaAndReset(pool: Pool): Promise<void> {
       destinations,
       ingest_sources,
       workspace_api_keys,
-      workspaces
+      workspaces,
+      alert_cooldowns
     RESTART IDENTITY CASCADE
   `);
 }

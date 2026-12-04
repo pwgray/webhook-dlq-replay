@@ -124,3 +124,10 @@ CREATE TABLE IF NOT EXISTS delivery_attempts (
   error_message    TEXT,
   succeeded        BOOLEAN NOT NULL DEFAULT FALSE
 );
+
+-- When each alert was last sent, shared by all worker instances so an alert goes out once
+-- per cooldown no matter how many workers are running (or restart).
+CREATE TABLE IF NOT EXISTS alert_cooldowns (
+  alert_key    TEXT PRIMARY KEY,
+  last_sent_at TIMESTAMPTZ NOT NULL
+);

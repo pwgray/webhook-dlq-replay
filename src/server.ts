@@ -14,6 +14,9 @@ import { WebhookDeliveryWorker } from "./workers/worker";
 import { CircuitBreakerRecoveryJob } from "./workers/circuit-recovery.job";
 import { MaintenanceJob } from "./workers/maintenance.job";
 import { SecretBox } from "./security/secret-box";
+import { apiKeysRoutes } from "./api/api-keys.routes";
+import { ingestSourcesRoutes } from "./api/ingest-sources.routes";
+import { IngestSourcesService } from "./api/ingest-sources.service";
 
 export interface AppConfig {
   port: number;
@@ -23,6 +26,8 @@ export interface AppConfig {
   slackWebhookUrl: string | null;
   workerConcurrency: number;
   secretBox: SecretBox;
+  /** Request logging; on by default, off in tests. */
+  logger?: boolean;
 }
 
 export function loadConfig(): AppConfig {
@@ -53,7 +58,7 @@ export function loadConfig(): AppConfig {
 
 export async function buildServer(pool: Pool, config: AppConfig): Promise<FastifyInstance> {
   const fastify = Fastify({
-    logger: true,
+    logger: config.logger ?? true,
   });
 
   const ingestService = new IngestService(pool, config.secretBox);
@@ -65,6 +70,7 @@ export async function buildServer(pool: Pool, config: AppConfig): Promise<Fastif
   );
   const replayService = new ReplayService(pool);
   const apiKeyService = new ApiKeyService(pool);
+  const ingestSourcesService = new IngestSourcesService(pool, config.secretBox);
 
   await fastify.register(ingestRoutes, { ingestService });
 
@@ -90,6 +96,8 @@ export async function buildServer(pool: Pool, config: AppConfig): Promise<Fastif
     await authedScope.register(eventsRoutes, { eventsService });
     await authedScope.register(destinationsRoutes, { destinationsService });
     await authedScope.register(replayRoutes, { replayService });
+    await authedScope.register(apiKeysRoutes, { apiKeyService });
+    await authedScope.register(ingestSourcesRoutes, { ingestSourcesService });
   });
 
   fastify.get("/healthz", async (_request, reply) => {
