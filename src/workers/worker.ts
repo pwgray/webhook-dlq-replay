@@ -10,6 +10,7 @@ interface ClaimedDeliveryRow {
   destination_id: string;
   workspace_id: string;
   state: string;
+  prior_state: string;
   attempt_count: number;
   raw_body: string;
   provider_event_id: string | null;
@@ -60,7 +61,7 @@ export class WebhookDeliveryWorker {
       const res = await client.query<ClaimedDeliveryRow>(
         `
         WITH due AS (
-          SELECT d.id
+          SELECT d.id, d.state AS prior_state
           FROM event_deliveries d
           JOIN destinations dest ON dest.id = d.destination_id
           WHERE d.state IN ('QUEUED', 'RETRY_SCHEDULED', 'REPLAY_QUEUED')
@@ -79,7 +80,7 @@ export class WebhookDeliveryWorker {
               updated_at = now()
           FROM due
           WHERE d.id = due.id
-          RETURNING d.*
+          RETURNING d.*, due.prior_state
         )
         SELECT
           c.id AS delivery_id,
@@ -87,6 +88,7 @@ export class WebhookDeliveryWorker {
           c.destination_id,
           c.workspace_id,
           c.state,
+          c.prior_state,
           c.attempt_count,
           e.raw_body,
           e.provider_event_id,
@@ -98,18 +100,10 @@ export class WebhookDeliveryWorker {
           dest.backoff_base_sec,
           dest.status AS destination_status,
           dest.consecutive_fails,
-          rb.id AS active_replay_batch_id
+          CASE WHEN c.prior_state = 'REPLAY_QUEUED' THEN c.replay_batch_id END AS active_replay_batch_id
         FROM claimed c
         JOIN webhook_events e ON e.id = c.event_id
         JOIN destinations dest ON dest.id = c.destination_id
-        LEFT JOIN LATERAL (
-          SELECT id
-          FROM replay_batches
-          WHERE workspace_id = c.workspace_id
-            AND (destination_id IS NULL OR destination_id = c.destination_id)
-          ORDER BY created_at DESC
-          LIMIT 1
-        ) rb ON c.state = 'REPLAY_QUEUED'
         `,
         [this.batchSize, this.workerId]
       );
@@ -130,7 +124,9 @@ export class WebhookDeliveryWorker {
     const nextAttemptNumber = row.attempt_count + 1;
     const triggerType = row.active_replay_batch_id
       ? "BATCH_REPLAY"
-      : row.attempt_count === 0
+      : row.prior_state === "REPLAY_QUEUED"
+        ? "MANUAL_REPLAY"
+        : row.attempt_count === 0
         ? "INITIAL"
         : "AUTO_RETRY";
 

@@ -86,6 +86,7 @@ export class CircuitBreakerRecoveryJob {
           )
           UPDATE event_deliveries ed
           SET state = 'REPLAY_QUEUED',
+              replay_batch_id = NULL,
               next_attempt_at = now() + ((tr.seq_idx * 100::bigint) * interval '1 millisecond'),
               locked_until = NULL,
               locked_by = NULL,

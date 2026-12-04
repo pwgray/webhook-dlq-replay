@@ -88,6 +88,10 @@ CREATE TABLE IF NOT EXISTS event_deliveries (
   UNIQUE (event_id, destination_id)
 );
 
+-- Which replay batch (if any) queued this delivery. Set by batch replay, cleared by other requeues.
+ALTER TABLE event_deliveries
+  ADD COLUMN IF NOT EXISTS replay_batch_id BIGINT REFERENCES replay_batches(id) ON DELETE SET NULL;
+
 CREATE INDEX IF NOT EXISTS idx_deliveries_due
   ON event_deliveries (next_attempt_at ASC, id ASC)
   WHERE state IN ('QUEUED', 'RETRY_SCHEDULED', 'REPLAY_QUEUED');
