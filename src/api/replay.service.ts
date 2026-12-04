@@ -1,4 +1,5 @@
 import { Pool } from "pg";
+import { eventTypeContainsPattern, eventTypeContainsSql } from "./filters";
 
 export interface BatchReplayRequest {
   workspaceId: string;
@@ -94,8 +95,8 @@ export class ReplayService {
         params.push(input.deliveryIds);
       }
       if (input.eventType) {
-        conditions.push(`e.event_type = $${idx++}`);
-        params.push(input.eventType);
+        conditions.push(eventTypeContainsSql("e.event_type", idx++));
+        params.push(eventTypeContainsPattern(input.eventType));
       }
       if (typeof input.lastHttpStatus === "number") {
         conditions.push(`d.last_http_status = $${idx++}`);

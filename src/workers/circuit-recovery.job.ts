@@ -1,5 +1,8 @@
 import { Pool, PoolClient } from "pg";
 
+/** last_error written by older versions when ingest dead-lettered for a non-ACTIVE destination. */
+export const LEGACY_INGEST_DEAD_LETTER_PATTERN = "Destination % at ingest";
+
 export interface CircuitRecoveryOptions {
   pollIntervalMs?: number;
   requeueCircuitDeadLetters?: boolean;
@@ -85,42 +88,63 @@ export class CircuitBreakerRecoveryJob {
       );
 
       const recovered = recoveredRes.rows;
-      if (recovered.length > 0 && this.requeueCircuitDeadLetters) {
-        const destinationIds = recovered.map((r) => r.id);
-        await client.query(
-          `
-          WITH to_requeue AS (
-            SELECT
-              d.id,
-              ROW_NUMBER() OVER (PARTITION BY d.destination_id ORDER BY d.dead_lettered_at ASC NULLS LAST, d.id ASC) - 1 AS seq_idx
-            FROM event_deliveries d
-            WHERE d.destination_id = ANY($1::bigint[])
-              AND d.state = 'DEAD_LETTERED'
-              AND d.last_error LIKE 'Destination circuit_open%'
-            LIMIT $2
-          )
-          UPDATE event_deliveries ed
-          SET state = 'REPLAY_QUEUED',
-              replay_batch_id = NULL,
-              next_attempt_at = now() + ((tr.seq_idx * 100::bigint) * interval '1 millisecond'),
-              locked_until = NULL,
-              locked_by = NULL,
-              updated_at = now()
-          FROM to_requeue tr
-          WHERE ed.id = tr.id
-          `,
-          [destinationIds, this.maxRequeuePerRecovery]
-        );
+      await client.query("COMMIT");
+
+      if (this.requeueCircuitDeadLetters) {
+        await this.requeueLegacyIngestDeadLetters(client);
       }
 
-      await client.query("COMMIT");
       return recovered.length;
     } catch (err) {
-      await client?.query("ROLLBACK").catch(() => {});
+      await client?.query("ROLLBACK").catch(() => {}); // no-op if nothing is open
       throw err;
     } finally {
       client?.release();
       this.isTickRunning = false;
     }
+  }
+
+  /**
+   * Older versions dead-lettered deliveries at ingest when a destination was paused or its
+   * circuit was open ("Destination <status> at ingest"), and only requeued 250 of them once,
+   * in no particular order, when the circuit closed. The rest were stranded.
+   *
+   * Every tick, requeue up to maxRequeuePerRecovery of those rows for ACTIVE destinations,
+   * oldest first and paced per destination, so any backlog drains over successive ticks.
+   */
+  async requeueLegacyIngestDeadLetters(client: PoolClient): Promise<number> {
+    const res = await client.query(
+      `
+      WITH locked AS (
+        SELECT d.id, d.destination_id, d.dead_lettered_at
+        FROM event_deliveries d
+        JOIN destinations dest ON dest.id = d.destination_id
+        WHERE dest.status = 'ACTIVE'
+          AND d.state = 'DEAD_LETTERED'
+          AND d.last_error LIKE $2
+        ORDER BY d.dead_lettered_at ASC NULLS LAST, d.id ASC
+        LIMIT $1
+        FOR UPDATE OF d SKIP LOCKED
+      ),
+      paced AS (
+        SELECT id,
+               ROW_NUMBER() OVER (
+                 PARTITION BY destination_id ORDER BY dead_lettered_at ASC NULLS LAST, id ASC
+               ) - 1 AS seq_idx
+        FROM locked
+      )
+      UPDATE event_deliveries ed
+      SET state = 'REPLAY_QUEUED',
+          replay_batch_id = NULL,
+          next_attempt_at = now() + ((p.seq_idx * 100::bigint) * interval '1 millisecond'),
+          locked_until = NULL,
+          locked_by = NULL,
+          updated_at = now()
+      FROM paced p
+      WHERE ed.id = p.id
+      `,
+      [this.maxRequeuePerRecovery, LEGACY_INGEST_DEAD_LETTER_PATTERN]
+    );
+    return res.rowCount ?? 0;
   }
 }

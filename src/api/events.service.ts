@@ -1,4 +1,5 @@
 import { Pool } from "pg";
+import { eventTypeContainsPattern, eventTypeContainsSql } from "./filters";
 
 export interface ListEventsQuery {
   workspaceId: string;
@@ -69,8 +70,8 @@ export class EventsService {
       params.push(query.destinationId);
     }
     if (query.eventType) {
-      conditions.push(`e.event_type ILIKE $${idx++}`);
-      params.push(`%${query.eventType}%`);
+      conditions.push(eventTypeContainsSql("e.event_type", idx++));
+      params.push(eventTypeContainsPattern(query.eventType));
     }
     if (typeof query.lastHttpStatus === "number") {
       conditions.push(`d.last_http_status = $${idx++}`);

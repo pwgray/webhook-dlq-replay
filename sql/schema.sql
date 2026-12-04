@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS ingest_sources (
   created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Custom sources only: accept a bare `sha256=` signature with no timestamp (replayable).
+-- Off by default; turn on per source only for senders that can't sign a timestamp.
+ALTER TABLE ingest_sources
+  ADD COLUMN IF NOT EXISTS allow_untimestamped_signatures BOOLEAN NOT NULL DEFAULT FALSE;
+
 CREATE TABLE IF NOT EXISTS destinations (
   id                 BIGSERIAL PRIMARY KEY,
   workspace_id       BIGINT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,

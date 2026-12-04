@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import { Pool } from "pg";
+import { SecretBox } from "../security/secret-box";
 import {
   extractEventMetadata,
   sanitizeHeaders,
@@ -11,7 +12,8 @@ export interface IngestOutcome {
   status: "accepted" | "duplicate" | "not_found" | "invalid_signature";
   eventId?: string;
   queuedCount?: number;
-  deadLetteredCount?: number;
+  /** Queued for a paused or circuit-open destination; delivered once it is ACTIVE again. */
+  heldCount?: number;
 }
 
 interface SourceRow {
@@ -19,10 +21,14 @@ interface SourceRow {
   workspace_id: string;
   provider: string | null;
   signing_secret: string;
+  allow_untimestamped_signatures: boolean;
 }
 
 export class IngestService {
-  constructor(private readonly pool: Pool) {}
+  constructor(
+    private readonly pool: Pool,
+    private readonly secretBox: SecretBox = SecretBox.plaintext()
+  ) {}
 
   async handleIngest(
     sourceSlug: string,
@@ -31,7 +37,7 @@ export class IngestService {
   ): Promise<IngestOutcome> {
     const sourceRes = await this.pool.query<SourceRow>(
       `
-      SELECT id, workspace_id, provider, signing_secret
+      SELECT id, workspace_id, provider, signing_secret, allow_untimestamped_signatures
       FROM ingest_sources
       WHERE slug = $1 AND active = TRUE
       LIMIT 1
@@ -46,9 +52,10 @@ export class IngestService {
 
     const isValid = verifyWebhookSignature(
       source.provider,
-      source.signing_secret,
+      this.secretBox.open(source.signing_secret, "ingest_sources.signing_secret"),
       rawBody,
-      headers
+      headers,
+      { allowUntimestampedCustom: source.allow_untimestamped_signatures }
     );
     if (!isValid) {
       return { status: "invalid_signature" };
@@ -119,42 +126,34 @@ export class IngestService {
 
       const eventId = insertEventRes.rows[0].id;
 
-      const deliveriesRes = await client.query<{ state: string }>(
+      // Every destination gets a QUEUED delivery, whatever its status. The worker only claims
+      // deliveries for ACTIVE destinations, so for a paused or circuit-open destination these
+      // wait and go out once it is active again. (Dead-lettering them here used to strand them.)
+      const deliveriesRes = await client.query<{ held: boolean }>(
         `
-        INSERT INTO event_deliveries (
-          event_id, destination_id, workspace_id, state,
-          last_error, next_attempt_at, dead_lettered_at
+        WITH inserted AS (
+          INSERT INTO event_deliveries (event_id, destination_id, workspace_id, state, next_attempt_at)
+          SELECT $1, d.id, $2, 'QUEUED', now()
+          FROM destinations d
+          WHERE d.ingest_source_id = $3
+          ON CONFLICT (event_id, destination_id) DO NOTHING
+          RETURNING destination_id
         )
-        SELECT
-          $1,
-          d.id,
-          $2,
-          CASE WHEN d.status = 'ACTIVE' THEN 'QUEUED' ELSE 'DEAD_LETTERED' END,
-          CASE WHEN d.status = 'ACTIVE' THEN NULL ELSE 'Destination ' || lower(d.status) || ' at ingest' END,
-          now(),
-          CASE WHEN d.status = 'ACTIVE' THEN NULL ELSE now() END
-        FROM destinations d
-        WHERE d.ingest_source_id = $3
-        ON CONFLICT (event_id, destination_id) DO NOTHING
-        RETURNING state
+        SELECT dest.status <> 'ACTIVE' AS held
+        FROM inserted i
+        JOIN destinations dest ON dest.id = i.destination_id
         `,
         [eventId, source.workspace_id, source.id]
       );
 
       await client.query("COMMIT");
 
-      let queuedCount = 0;
-      let deadLetteredCount = 0;
-      for (const row of deliveriesRes.rows) {
-        if (row.state === "QUEUED") queuedCount++;
-        if (row.state === "DEAD_LETTERED") deadLetteredCount++;
-      }
-
+      const heldCount = deliveriesRes.rows.filter((r) => r.held).length;
       return {
         status: "accepted",
         eventId,
-        queuedCount,
-        deadLetteredCount,
+        queuedCount: deliveriesRes.rows.length - heldCount,
+        heldCount,
       };
     } catch (err) {
       await client.query("ROLLBACK");

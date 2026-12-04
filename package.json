@@ -7,7 +7,8 @@
     "start": "node dist/server.js",
     "test": "node --import tsx --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "test:unit": "node --import tsx --test test/unit.test.ts",
-    "typecheck": "tsc -p tsconfig.test.json"
+    "typecheck": "tsc -p tsconfig.test.json",
+    "encrypt-secrets": "node dist/scripts/encrypt-secrets.js"
   },
   "dependencies": {
     "fastify": "^5.0.0",

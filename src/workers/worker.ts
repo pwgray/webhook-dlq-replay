@@ -4,6 +4,7 @@ import { buildOutboundHeaders } from "./signing";
 import { computeNextRetryAt, isTransientHttpStatus } from "./backoff";
 import { assertSafeDestinationUrl, DestinationUrlError } from "../security/ssrf-guard";
 import { guardedPost } from "./http-post";
+import { SecretBox, SecretDecryptionError } from "../security/secret-box";
 
 interface ClaimedDeliveryRow {
   delivery_id: string;
@@ -39,7 +40,8 @@ export class WebhookDeliveryWorker {
     private readonly batchSize = 25,
     private readonly circuitBreakerThreshold = 15,
     private readonly allowHttpDestinations = false,
-    private readonly allowLoopbackDestinations = false
+    private readonly allowLoopbackDestinations = false,
+    private readonly secretBox: SecretBox = SecretBox.plaintext()
   ) {}
 
   /**
@@ -161,17 +163,6 @@ export class WebhookDeliveryWorker {
         : "AUTO_RETRY";
 
     const attemptId = crypto.randomUUID();
-    const headers = buildOutboundHeaders({
-      hmacSecret: row.hmac_secret,
-      rawBody: row.raw_body,
-      attemptId,
-      eventId: row.event_id,
-      providerEventId: row.provider_event_id,
-      eventType: row.event_type,
-      triggerType,
-      replayBatchId: row.active_replay_batch_id,
-    });
-
     const startedAt = new Date();
     const startMs = Date.now();
     let httpStatus: number | null = null;
@@ -181,6 +172,17 @@ export class WebhookDeliveryWorker {
     let forceDeadLetter = false;
 
     try {
+      const headers = buildOutboundHeaders({
+        hmacSecret: this.secretBox.open(row.hmac_secret, "destinations.hmac_secret"),
+        rawBody: row.raw_body,
+        attemptId,
+        eventId: row.event_id,
+        providerEventId: row.provider_event_id,
+        eventType: row.event_type,
+        triggerType,
+        replayBatchId: row.active_replay_batch_id,
+      });
+
       // Checks protocol, credentials and literal IPs. Hostnames are checked by guardedPost at
       // connect time, against the exact addresses it connects to (no DNS-rebinding window).
       const safeUrl = await assertSafeDestinationUrl(row.target_url, {
@@ -207,6 +209,10 @@ export class WebhookDeliveryWorker {
       if (err instanceof DestinationUrlError && err.code === "BLOCKED_DESTINATION_HOST") {
         forceDeadLetter = true;
         errorMessage = `SSRF_BLOCKED: ${err.message}`;
+      } else if (err instanceof SecretDecryptionError) {
+        // Retrying can't help until the key is fixed; dead-letter so it can be replayed then.
+        forceDeadLetter = true;
+        errorMessage = `SECRET_DECRYPT_FAILED: ${err.message}`;
       } else {
         errorMessage = err instanceof Error ? err.message : "Unknown delivery error";
       }

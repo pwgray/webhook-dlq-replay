@@ -13,6 +13,7 @@ import { ApiKeyService, extractBearerOrHeaderKey } from "./security/api-keys.ser
 import { WebhookDeliveryWorker } from "./workers/worker";
 import { CircuitBreakerRecoveryJob } from "./workers/circuit-recovery.job";
 import { MaintenanceJob } from "./workers/maintenance.job";
+import { SecretBox } from "./security/secret-box";
 
 export interface AppConfig {
   port: number;
@@ -21,6 +22,7 @@ export interface AppConfig {
   allowHttpDestinations: boolean;
   slackWebhookUrl: string | null;
   workerConcurrency: number;
+  secretBox: SecretBox;
 }
 
 export function loadConfig(): AppConfig {
@@ -31,6 +33,13 @@ export function loadConfig(): AppConfig {
 
   const parsedConcurrency = Number(process.env.WORKER_CONCURRENCY ?? 2);
 
+  const secretBox = SecretBox.fromEnv();
+  if (!secretBox.encrypts && process.env.NODE_ENV === "production") {
+    throw new Error(
+      "MISSING_SECRETS_ENCRYPTION_KEY: set SECRETS_ENCRYPTION_KEY (openssl rand -base64 32) so signing secrets are encrypted at rest."
+    );
+  }
+
   return {
     port: Number(process.env.PORT ?? 3000),
     host: process.env.HOST ?? "0.0.0.0",
@@ -38,6 +47,7 @@ export function loadConfig(): AppConfig {
     allowHttpDestinations: process.env.ALLOW_HTTP_DESTINATIONS === "true",
     slackWebhookUrl: process.env.SLACK_WEBHOOK_URL ?? null,
     workerConcurrency: Number.isFinite(parsedConcurrency) ? Math.max(0, parsedConcurrency) : 2,
+    secretBox,
   };
 }
 
@@ -46,9 +56,13 @@ export async function buildServer(pool: Pool, config: AppConfig): Promise<Fastif
     logger: true,
   });
 
-  const ingestService = new IngestService(pool);
+  const ingestService = new IngestService(pool, config.secretBox);
   const eventsService = new EventsService(pool);
-  const destinationsService = new DestinationsService(pool, config.allowHttpDestinations);
+  const destinationsService = new DestinationsService(
+    pool,
+    config.allowHttpDestinations,
+    config.secretBox
+  );
   const replayService = new ReplayService(pool);
   const apiKeyService = new ApiKeyService(pool);
 
@@ -104,7 +118,8 @@ export async function main(): Promise<void> {
       25,
       15,
       config.allowHttpDestinations,
-      config.allowHttpDestinations
+      config.allowHttpDestinations,
+      config.secretBox
     );
   });
 
