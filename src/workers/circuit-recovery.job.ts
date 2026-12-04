@@ -1,4 +1,4 @@
-import { Pool } from "pg";
+import { Pool, PoolClient } from "pg";
 
 export interface CircuitRecoveryOptions {
   pollIntervalMs?: number;
@@ -24,10 +24,22 @@ export class CircuitBreakerRecoveryJob {
 
   start(): void {
     if (this.timer) return;
-    void this.runTick();
+    void this.safeTick();
     this.timer = setInterval(() => {
-      void this.runTick();
+      void this.safeTick();
     }, this.pollIntervalMs);
+  }
+
+  /**
+   * Runs one tick from the timer. Errors are logged, never rethrown: an unhandled rejection
+   * here (Slack down, a database blip) would crash the whole process on Node 15+.
+   */
+  private async safeTick(): Promise<void> {
+    try {
+      await this.runTick();
+    } catch (err) {
+      console.error("[circuit-recovery] tick failed:", err);
+    }
   }
 
   stop(): void {
@@ -41,8 +53,11 @@ export class CircuitBreakerRecoveryJob {
     if (this.isTickRunning) return 0;
     this.isTickRunning = true;
 
-    const client = await this.pool.connect();
+    let client: PoolClient | null = null;
     try {
+      // Connecting inside the try ensures isTickRunning is reset if the pool is unavailable;
+      // otherwise one failed connect would stop this job for the life of the process.
+      client = await this.pool.connect();
       await client.query("BEGIN");
 
       const recoveredRes = await client.query<{
@@ -101,10 +116,10 @@ export class CircuitBreakerRecoveryJob {
       await client.query("COMMIT");
       return recovered.length;
     } catch (err) {
-      await client.query("ROLLBACK");
+      await client?.query("ROLLBACK").catch(() => {});
       throw err;
     } finally {
-      client.release();
+      client?.release();
       this.isTickRunning = false;
     }
   }

@@ -19,23 +19,32 @@ export interface RecordedRequest {
 export class MockWebhookReceiver {
   private server: http.Server | null = null;
   public readonly requests: RecordedRequest[] = [];
-  private responseQueue: Array<{ status: number; body: string }> = [];
-  private defaultResponse = { status: 200, body: '{"ok":true}' };
+  private responseQueue: Array<{ status: number; body: string; delayMs: number }> = [];
+  private defaultResponse = { status: 200, body: '{"ok":true}', delayMs: 0 };
 
-  setDefaultResponse(status: number, body = '{"ok":true}'): void {
-    this.defaultResponse = { status, body };
+  setDefaultResponse(status: number, body = '{"ok":true}', delayMs = 0): void {
+    this.defaultResponse = { status, body, delayMs };
   }
 
-  enqueueResponses(...responses: Array<{ status: number; body?: string }>): void {
+  enqueueResponses(...responses: Array<{ status: number; body?: string; delayMs?: number }>): void {
     for (const r of responses) {
-      this.responseQueue.push({ status: r.status, body: r.body ?? "" });
+      this.responseQueue.push({ status: r.status, body: r.body ?? "", delayMs: r.delayMs ?? 0 });
     }
   }
 
   reset(): void {
     this.requests.length = 0;
     this.responseQueue.length = 0;
-    this.defaultResponse = { status: 200, body: '{"ok":true}' };
+    this.defaultResponse = { status: 200, body: '{"ok":true}', delayMs: 0 };
+  }
+
+  /** Resolves once at least `count` requests have arrived. */
+  async waitForRequests(count: number, timeoutMs = 5000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.requests.length < count) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for ${count} request(s)`);
+      await new Promise((r) => setTimeout(r, 10));
+    }
   }
 
   async start(): Promise<string> {
@@ -52,8 +61,10 @@ export class MockWebhookReceiver {
         });
 
         const next = this.responseQueue.shift() ?? this.defaultResponse;
-        res.writeHead(next.status, { "Content-Type": "application/json" });
-        res.end(next.body);
+        setTimeout(() => {
+          res.writeHead(next.status, { "Content-Type": "application/json" });
+          res.end(next.body);
+        }, next.delayMs);
       });
     });
 

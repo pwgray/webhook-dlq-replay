@@ -3,6 +3,7 @@ import { Pool, PoolClient } from "pg";
 import { buildOutboundHeaders } from "./signing";
 import { computeNextRetryAt, isTransientHttpStatus } from "./backoff";
 import { assertSafeDestinationUrl, DestinationUrlError } from "../security/ssrf-guard";
+import { guardedPost } from "./http-post";
 
 interface ClaimedDeliveryRow {
   delivery_id: string;
@@ -25,6 +26,9 @@ interface ClaimedDeliveryRow {
   active_replay_batch_id: string | null;
 }
 
+/** How long a claim lasts. A DELIVERING row whose lock has expired is reclaimed. */
+const CLAIM_LOCK_SECONDS = 60;
+
 export class WebhookDeliveryWorker {
   private running = false;
 
@@ -38,11 +42,21 @@ export class WebhookDeliveryWorker {
     private readonly allowLoopbackDestinations = false
   ) {}
 
+  /**
+   * Runs until stop() is called. Resolves only after the in-flight tick has finished and
+   * recorded its outcomes, so callers can await it before closing the database pool.
+   * Never rejects: a failed tick (e.g. a database blip) is logged and retried after a pause.
+   */
   async start(): Promise<void> {
     this.running = true;
     while (this.running) {
-      const processed = await this.tick();
-      if (processed === 0) {
+      let processed = 0;
+      try {
+        processed = await this.tick();
+      } catch (err) {
+        console.error(`[worker ${this.workerId}] tick failed:`, err);
+      }
+      if (processed === 0 && this.running) {
         await sleep(this.pollIntervalMs);
       }
     }
@@ -64,8 +78,12 @@ export class WebhookDeliveryWorker {
           SELECT d.id, d.state AS prior_state
           FROM event_deliveries d
           JOIN destinations dest ON dest.id = d.destination_id
-          WHERE d.state IN ('QUEUED', 'RETRY_SCHEDULED', 'REPLAY_QUEUED')
-            AND d.next_attempt_at <= now()
+          WHERE (
+              (d.state IN ('QUEUED', 'RETRY_SCHEDULED', 'REPLAY_QUEUED') AND d.next_attempt_at <= now())
+              -- A worker claimed this row but died (or was shut down) before recording an
+              -- outcome. Its lock has expired, so pick it up again (at-least-once delivery).
+              OR (d.state = 'DELIVERING' AND d.locked_until < now())
+            )
             AND (d.locked_until IS NULL OR d.locked_until < now())
             AND dest.status = 'ACTIVE'
           ORDER BY d.next_attempt_at ASC, d.id ASC
@@ -75,7 +93,7 @@ export class WebhookDeliveryWorker {
         claimed AS (
           UPDATE event_deliveries d
           SET state = 'DELIVERING',
-              locked_until = now() + interval '60 seconds',
+              locked_until = now() + make_interval(secs => $3),
               locked_by = $2,
               updated_at = now()
           FROM due
@@ -100,12 +118,15 @@ export class WebhookDeliveryWorker {
           dest.backoff_base_sec,
           dest.status AS destination_status,
           dest.consecutive_fails,
-          CASE WHEN c.prior_state = 'REPLAY_QUEUED' THEN c.replay_batch_id END AS active_replay_batch_id
+          -- replay_batch_id is cleared once the batch has counted this delivery, so a set value
+          -- on a reclaimed DELIVERING row means the batch attempt never finished.
+          CASE WHEN c.prior_state IN ('REPLAY_QUEUED', 'DELIVERING') THEN c.replay_batch_id END
+            AS active_replay_batch_id
         FROM claimed c
         JOIN webhook_events e ON e.id = c.event_id
         JOIN destinations dest ON dest.id = c.destination_id
         `,
-        [this.batchSize, this.workerId]
+        [this.batchSize, this.workerId, CLAIM_LOCK_SECONDS]
       );
       rows = res.rows;
       await client.query("COMMIT");
@@ -116,7 +137,16 @@ export class WebhookDeliveryWorker {
       client.release();
     }
 
-    await Promise.allSettled(rows.map((row) => this.processDelivery(row)));
+    const results = await Promise.allSettled(rows.map((row) => this.processDelivery(row)));
+    results.forEach((result, i) => {
+      if (result.status === "rejected") {
+        // The row stays DELIVERING and is reclaimed once its lock expires.
+        console.error(
+          `[worker ${this.workerId}] failed to record outcome for delivery ${rows[i].delivery_id}:`,
+          result.reason
+        );
+      }
+    });
     return rows.length;
   }
 
@@ -150,26 +180,25 @@ export class WebhookDeliveryWorker {
     let succeeded = false;
     let forceDeadLetter = false;
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), row.timeout_ms);
-
     try {
+      // Checks protocol, credentials and literal IPs. Hostnames are checked by guardedPost at
+      // connect time, against the exact addresses it connects to (no DNS-rebinding window).
       const safeUrl = await assertSafeDestinationUrl(row.target_url, {
         allowHttp: this.allowHttpDestinations,
         allowLoopback: this.allowLoopbackDestinations,
+        resolveHostnames: false,
       });
 
-      const response = await fetch(safeUrl.toString(), {
-        method: "POST",
+      const response = await guardedPost(safeUrl, {
         headers,
         body: row.raw_body,
-        signal: controller.signal,
-        redirect: "manual",
+        timeoutMs: row.timeout_ms,
+        allowLoopback: this.allowLoopbackDestinations,
+        maxResponseBytes: 2048,
       });
 
       httpStatus = response.status;
-      const text = await response.text();
-      responseSnippet = text.slice(0, 2048);
+      responseSnippet = response.bodySnippet;
       succeeded = response.status >= 200 && response.status < 300;
       if (!succeeded) {
         errorMessage = `HTTP ${response.status}`;
@@ -181,8 +210,6 @@ export class WebhookDeliveryWorker {
       } else {
         errorMessage = err instanceof Error ? err.message : "Unknown delivery error";
       }
-    } finally {
-      clearTimeout(timer);
     }
 
     const finishedAt = new Date();
@@ -327,17 +354,24 @@ export class WebhookDeliveryWorker {
           );
         }
 
-        const nextFails = row.consecutive_fails + 1;
-        const tripCircuit = nextFails >= this.circuitBreakerThreshold;
+        // Increment in SQL, not from the claimed snapshot: deliveries to one destination are
+        // processed in parallel, and snapshot+1 would make every one of them write the same value.
+        // Only an ACTIVE destination trips; a PAUSED one stays paused.
         await client.query(
           `
           UPDATE destinations
-          SET consecutive_fails = $2,
-              status = CASE WHEN $3 THEN 'CIRCUIT_OPEN' ELSE status END,
-              circuit_open_until = CASE WHEN $3 THEN now() + interval '5 minutes' ELSE circuit_open_until END
+          SET consecutive_fails = consecutive_fails + 1,
+              status = CASE
+                WHEN status = 'ACTIVE' AND consecutive_fails + 1 >= $2 THEN 'CIRCUIT_OPEN'
+                ELSE status
+              END,
+              circuit_open_until = CASE
+                WHEN status = 'ACTIVE' AND consecutive_fails + 1 >= $2 THEN now() + interval '5 minutes'
+                ELSE circuit_open_until
+              END
           WHERE id = $1
           `,
-          [row.destination_id, nextFails, tripCircuit]
+          [row.destination_id, this.circuitBreakerThreshold]
         );
       }
 
@@ -350,6 +384,10 @@ export class WebhookDeliveryWorker {
           `,
           [row.active_replay_batch_id]
         );
+        // Counted once; a later retry or reclaim of this row must not count it again.
+        await client.query(`UPDATE event_deliveries SET replay_batch_id = NULL WHERE id = $1`, [
+          row.delivery_id,
+        ]);
       }
 
       await client.query("COMMIT");

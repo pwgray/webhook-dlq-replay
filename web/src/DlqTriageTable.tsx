@@ -11,7 +11,7 @@ interface DlqTriageTableProps {
   onFiltersChange: (next: DlqFilters) => void;
   onToggleSelect: (deliveryId: string) => void;
   onToggleSelectAll: () => void;
-  onInspectEvent: (eventId: string) => void;
+  onInspectEvent: (eventId: string, deliveryId: string) => void;
   onReplaySingle: (deliveryId: string) => Promise<void>;
   onOpenBatchModal: (mode: "selected" | "filtered") => void;
 }
@@ -147,7 +147,7 @@ export const DlqTriageTable: React.FC<DlqTriageTableProps> = ({
                         : "—"}
                     </td>
                     <td className="row-actions">
-                      <button type="button" onClick={() => onInspectEvent(item.eventId)}>
+                      <button type="button" onClick={() => onInspectEvent(item.eventId, item.deliveryId)}>
                         Inspect
                       </button>
                       <button

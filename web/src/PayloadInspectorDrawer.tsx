@@ -3,13 +3,16 @@ import type { EventDetailResponse } from "./useDlqApi";
 
 interface PayloadInspectorDrawerProps {
   eventId: string | null;
-  loadDetail: (eventId: string) => Promise<EventDetailResponse>;
+  /** The delivery (row) the user clicked. Detail, attempts and Replay all apply to this one. */
+  deliveryId: string | null;
+  loadDetail: (eventId: string, deliveryId: string) => Promise<EventDetailResponse>;
   onClose: () => void;
   onReplayDelivery: (deliveryId: string) => Promise<void>;
 }
 
 export const PayloadInspectorDrawer: React.FC<PayloadInspectorDrawerProps> = ({
   eventId,
+  deliveryId,
   loadDetail,
   onClose,
   onReplayDelivery,
@@ -21,7 +24,7 @@ export const PayloadInspectorDrawer: React.FC<PayloadInspectorDrawerProps> = ({
   const [replaying, setReplaying] = useState(false);
 
   useEffect(() => {
-    if (!eventId) {
+    if (!eventId || !deliveryId) {
       setDetail(null);
       return;
     }
@@ -29,7 +32,7 @@ export const PayloadInspectorDrawer: React.FC<PayloadInspectorDrawerProps> = ({
     setLoading(true);
     setError(null);
 
-    loadDetail(eventId)
+    loadDetail(eventId, deliveryId)
       .then((data) => {
         if (!cancelled) setDetail(data);
       })
@@ -45,7 +48,7 @@ export const PayloadInspectorDrawer: React.FC<PayloadInspectorDrawerProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [eventId, loadDetail]);
+  }, [eventId, deliveryId, loadDetail]);
 
   if (!eventId) return null;
 
@@ -58,7 +61,7 @@ export const PayloadInspectorDrawer: React.FC<PayloadInspectorDrawerProps> = ({
     setReplaying(true);
     try {
       await onReplayDelivery(detail.deliveryId);
-      const refreshed = await loadDetail(detail.eventId);
+      const refreshed = await loadDetail(detail.eventId, detail.deliveryId);
       setDetail(refreshed);
     } finally {
       setReplaying(false);

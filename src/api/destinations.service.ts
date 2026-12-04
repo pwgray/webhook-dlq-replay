@@ -40,13 +40,23 @@ export interface DestinationDto {
   createdAt: string;
 }
 
+export interface CreatedDestinationDto extends DestinationDto {
+  hmacSecret: string;
+}
+
 export class DestinationsService {
   constructor(
     private readonly pool: Pool,
     private readonly allowHttp = false
   ) {}
 
-  async createDestination(input: CreateDestinationInput): Promise<DestinationDto | "SOURCE_NOT_FOUND"> {
+  /**
+   * Creates a destination. The response includes `hmacSecret` (generated if not supplied):
+   * this is the only time it is returned, so the receiver can be configured to verify signatures.
+   */
+  async createDestination(
+    input: CreateDestinationInput
+  ): Promise<CreatedDestinationDto | "SOURCE_NOT_FOUND"> {
     await assertSafeDestinationUrl(input.targetUrl, {
       allowHttp: this.allowHttp,
       allowLoopback: this.allowHttp,
@@ -105,7 +115,7 @@ export class DestinationsService {
       ]
     );
 
-    return this.toDto(res.rows[0]);
+    return { ...this.toDto(res.rows[0]), hmacSecret: secret };
   }
 
   async updateDestination(input: UpdateDestinationInput): Promise<DestinationDto | null> {

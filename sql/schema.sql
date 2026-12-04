@@ -96,6 +96,11 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_due
   ON event_deliveries (next_attempt_at ASC, id ASC)
   WHERE state IN ('QUEUED', 'RETRY_SCHEDULED', 'REPLAY_QUEUED');
 
+-- Lets the worker find claimed rows whose lock expired (crashed or interrupted worker).
+CREATE INDEX IF NOT EXISTS idx_deliveries_stale_claims
+  ON event_deliveries (locked_until)
+  WHERE state = 'DELIVERING';
+
 CREATE INDEX IF NOT EXISTS idx_deliveries_dlq
   ON event_deliveries (workspace_id, dead_lettered_at DESC NULLS LAST)
   WHERE state = 'DEAD_LETTERED';
