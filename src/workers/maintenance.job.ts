@@ -27,7 +27,6 @@ interface DlqSpikeRow {
 export class MaintenanceJob {
   private timer: NodeJS.Timeout | null = null;
   private isTickRunning = false;
-  private readonly lastAlertAt = new Map<string, number>();
 
   private readonly pollIntervalMs: number;
   private readonly retentionBatchSize: number;
@@ -167,22 +166,49 @@ export class MaintenanceJob {
     );
 
     let alertsSent = 0;
-    const nowMs = Date.now();
 
     for (const row of spikesRes.rows) {
-      const alertKey = `${row.workspace_id}:${row.destination_id}`;
-      const previousAlertMs = this.lastAlertAt.get(alertKey) ?? 0;
-
-      if (nowMs - previousAlertMs < this.alertCooldownMs) {
-        continue;
+      const alertKey = `dlq-spike:${row.workspace_id}:${row.destination_id}`;
+      if (!(await this.claimAlert(alertKey))) {
+        continue; // sent recently, by this or another instance
       }
 
-      await this.postSlackSpikeAlert(row);
-      this.lastAlertAt.set(alertKey, nowMs);
+      try {
+        await this.postSlackSpikeAlert(row);
+      } catch (err) {
+        await this.releaseAlert(alertKey); // let the next tick try again
+        throw err;
+      }
       alertsSent++;
     }
 
     return alertsSent;
+  }
+
+  /**
+   * Atomically claims the right to send an alert. The cooldown lives in Postgres rather than
+   * in memory, so with several worker instances (or after a restart) each alert goes out once
+   * per cooldown instead of once per process.
+   */
+  private async claimAlert(alertKey: string): Promise<boolean> {
+    const res = await this.pool.query(
+      `
+      INSERT INTO alert_cooldowns (alert_key, last_sent_at)
+      VALUES ($1, now())
+      ON CONFLICT (alert_key) DO UPDATE
+        SET last_sent_at = now()
+        WHERE alert_cooldowns.last_sent_at <= now() - make_interval(secs => $2::double precision)
+      RETURNING alert_key
+      `,
+      [alertKey, this.alertCooldownMs / 1000]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  private async releaseAlert(alertKey: string): Promise<void> {
+    await this.pool
+      .query(`UPDATE alert_cooldowns SET last_sent_at = 'epoch' WHERE alert_key = $1`, [alertKey])
+      .catch(() => {});
   }
 
   private async postSlackSpikeAlert(row: DlqSpikeRow): Promise<void> {

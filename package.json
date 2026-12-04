@@ -8,7 +8,8 @@
     "test": "node --import tsx --test --test-concurrency=1 \"test/**/*.test.ts\"",
     "test:unit": "node --import tsx --test test/unit.test.ts",
     "typecheck": "tsc -p tsconfig.test.json",
-    "encrypt-secrets": "node dist/scripts/encrypt-secrets.js"
+    "encrypt-secrets": "node dist/scripts/encrypt-secrets.js",
+    "create-workspace": "node dist/scripts/create-workspace.js"
   },
   "dependencies": {
     "fastify": "^5.0.0",

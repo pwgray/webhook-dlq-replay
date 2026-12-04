@@ -5,6 +5,7 @@ import type {
   DlqFilters,
   ReplayBatchStatus,
 } from "./useDlqApi";
+import { batchPhase, MAX_CONSECUTIVE_POLL_FAILURES } from "./batchProgress";
 
 interface BatchReplayModalProps {
   isOpen: boolean;
@@ -32,10 +33,12 @@ export const BatchReplayModal: React.FC<BatchReplayModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [batchStatus, setBatchStatus] = useState<ReplayBatchStatus | null>(null);
+  const [pollFailures, setPollFailures] = useState(0);
 
   useEffect(() => {
     setBatchStatus(null);
     setError(null);
+    setPollFailures(0);
     if (mode === "selected" && selectedIds.length > 0) {
       setLimit(selectedIds.length);
     }
@@ -43,19 +46,33 @@ export const BatchReplayModal: React.FC<BatchReplayModalProps> = ({
 
   useEffect(() => {
     if (!batchStatus) return;
-    if (batchStatus.completedCount >= batchStatus.requestedCount && batchStatus.requestedCount > 0) {
+    const phase = batchPhase(batchStatus);
+    if (phase === "done") {
       void onBatchComplete();
       return;
     }
+    if (phase === "empty" || pollFailures >= MAX_CONSECUTIVE_POLL_FAILURES) {
+      return; // nothing to wait for, or the API is unreachable: stop polling
+    }
 
-    const timer = window.setInterval(() => {
-      void onPollBatch(batchStatus.batchId).then((next) => {
-        setBatchStatus(next);
-      });
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      onPollBatch(batchStatus.batchId)
+        .then((next) => {
+          if (cancelled) return;
+          setPollFailures(0);
+          setBatchStatus(next);
+        })
+        .catch(() => {
+          if (!cancelled) setPollFailures((n) => n + 1);
+        });
     }, 1500);
 
-    return () => window.clearInterval(timer);
-  }, [batchStatus, onPollBatch, onBatchComplete]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [batchStatus, pollFailures, onPollBatch, onBatchComplete]);
 
   if (!isOpen) return null;
 
@@ -153,6 +170,15 @@ export const BatchReplayModal: React.FC<BatchReplayModalProps> = ({
               <strong>{batchStatus.requestedCount}</strong> processed ({progressPct}%)
             </p>
             <progress max={Math.max(1, batchStatus.requestedCount)} value={batchStatus.completedCount} />
+            {batchPhase(batchStatus) === "empty" && (
+              <p>No dead-lettered deliveries matched, so nothing was replayed.</p>
+            )}
+            {pollFailures >= MAX_CONSECUTIVE_POLL_FAILURES && (
+              <p role="alert" className="dlq-error">
+                Lost contact with the server while tracking this batch. The replay keeps running;
+                refresh the list to see results.
+              </p>
+            )}
             <div className="modal-actions">
               <button type="button" onClick={onClose}>
                 Done
