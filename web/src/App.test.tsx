@@ -45,7 +45,17 @@ function mockApi(routes: Record<string, Handler>) {
     return handler(url, init);
   });
   vi.stubGlobal("fetch", fetchMock);
-  return { calls, count: (method: string, path: string) => calls.filter((c) => c.method === method && c.path.startsWith(path)).length };
+  const count = (method: string, path: string) =>
+    calls.filter((c) => c.method === method && c.path.startsWith(path)).length;
+  /** List requests whose event_type filter is exactly `eventType`. */
+  const listsFor = (eventType: string) =>
+    calls.filter(
+      (c) =>
+        c.method === "GET" &&
+        c.path.startsWith("/v1/events?") &&
+        new URL(c.path, "http://x").searchParams.get("event_type") === eventType
+    ).length;
+  return { calls, count, listsFor };
 }
 
 const detailFor = (deliveryId: string) => ({
@@ -145,7 +155,7 @@ describe("DLQ console", () => {
 
   it("ignores a slow response for an older filter", async () => {
     let releaseSlow: () => void = () => {};
-    mockApi({
+    const api = mockApi({
       "GET /v1/events": (url) => {
         const filter = url.searchParams.get("event_type");
         if (filter === "i") {
@@ -165,12 +175,59 @@ describe("DLQ console", () => {
     render(<DlqConsolePage apiBaseUrl="" apiKey={KEY} />);
 
     const filter = await screen.findByPlaceholderText(/Filter event type/);
-    await user.type(filter, "in");
+    // Pause past the debounce between keys, so "i" and "in" are both requested.
+    await user.type(filter, "i");
+    await waitFor(() => expect(api.listsFor("i")).toBe(1));
+    await user.type(filter, "n");
     expect(await screen.findByText("https://fresh.example.com")).toBeInTheDocument();
 
     await act(async () => releaseSlow());
     expect(screen.queryByText("https://stale.example.com")).not.toBeInTheDocument();
     expect(screen.getByText("https://fresh.example.com")).toBeInTheDocument();
+  });
+
+  it("sends one request after typing stops, not one per keystroke", async () => {
+    const api = mockApi({ "GET /v1/events": () => json({ items: [item(1)], totalEstimate: 1 }) });
+    const user = userEvent.setup();
+    render(<DlqConsolePage apiBaseUrl="" apiKey={KEY} />);
+
+    await user.type(await screen.findByPlaceholderText(/Filter event type/), "invoice.paid");
+    await waitFor(() => expect(api.listsFor("invoice.paid")).toBe(1));
+    const filtered = api.calls.filter((c) => c.path.includes("event_type="));
+    expect(filtered.map((c) => new URL(c.path, "http://x").searchParams.get("event_type"))).toEqual([
+      "invoice.paid",
+    ]);
+  });
+
+  it("applies the filter immediately on Enter", async () => {
+    const api = mockApi({ "GET /v1/events": () => json({ items: [item(1)], totalEstimate: 1 }) });
+    const user = userEvent.setup();
+    render(<DlqConsolePage apiBaseUrl="" apiKey={KEY} />);
+    const filter = await screen.findByPlaceholderText(/Filter event type/);
+    await user.type(filter, "charge{Enter}");
+    expect(api.listsFor("charge")).toBe(1);
+  });
+
+  it("batch-replays what's typed, even when clicked before the debounce fires", async () => {
+    let batchBody: { eventType?: string } = {};
+    mockApi({
+      "GET /v1/events": () => json({ items: [item(1)], totalEstimate: 1 }),
+      "POST /v1/replays/batch": (_url, init) => {
+        batchBody = JSON.parse(String(init?.body));
+        return json({ batchId: "9", requestedCount: 1, paceDelayMs: 50 }, 202);
+      },
+      "GET /v1/replays/9": () =>
+        json({ batchId: "9", requestedCount: 1, completedCount: 0, createdAt: "2026-12-01T10:00:00Z" }),
+    });
+    const user = userEvent.setup();
+    render(<DlqConsolePage apiBaseUrl="" apiKey={KEY} />);
+
+    await user.type(await screen.findByPlaceholderText(/Filter event type/), "invoice");
+    // No waiting: click straight away, inside the debounce window.
+    await user.click(screen.getByRole("button", { name: "Batch Replay Matching Filter" }));
+    await user.click(screen.getByRole("button", { name: "Start Paced Replay" }));
+    await screen.findByText(/Batch #9/);
+    expect(batchBody.eventType).toBe("invoice");
   });
 
   it("refreshes the list once when a batch replay completes (it used to loop forever)", async () => {
