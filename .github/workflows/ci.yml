@@ -47,3 +47,15 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the production image
+        run: docker build -t webhook-dlq-replay:ci .
+      - name: Image starts and has the compiled app
+        run: |
+          docker run --rm --entrypoint node webhook-dlq-replay:ci -e "require('/app/dist/server.js'); console.log('ok')"
+          docker run --rm --entrypoint sh webhook-dlq-replay:ci -c 'test "$NODE_ENV" = production && test "$(id -un)" = appuser && test ! -e node_modules/typescript'

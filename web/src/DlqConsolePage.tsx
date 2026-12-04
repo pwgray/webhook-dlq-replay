@@ -15,7 +15,7 @@ export const DlqConsolePage: React.FC<{ apiBaseUrl: string; apiKey: string }> = 
   const client = useMemo(() => createDlqClient(apiBaseUrl, apiKey), [apiBaseUrl, apiKey]);
   const [filters, setFilters] = useState<DlqFilters>({ limit: 50 });
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [inspectedEventId, setInspectedEventId] = useState<string | null>(null);
+  const [inspected, setInspected] = useState<{ eventId: string; deliveryId: string } | null>(null);
   const [batchModal, setBatchModal] = useState<{ open: boolean; mode: "selected" | "filtered" }>({
     open: false,
     mode: "filtered",
@@ -56,15 +56,16 @@ export const DlqConsolePage: React.FC<{ apiBaseUrl: string; apiKey: string }> = 
         }}
         onToggleSelect={toggleSelect}
         onToggleSelectAll={toggleSelectAll}
-        onInspectEvent={(eventId) => setInspectedEventId(eventId)}
+        onInspectEvent={(eventId, deliveryId) => setInspected({ eventId, deliveryId })}
         onReplaySingle={handleReplaySingle}
         onOpenBatchModal={(mode) => setBatchModal({ open: true, mode })}
       />
 
       <PayloadInspectorDrawer
-        eventId={inspectedEventId}
-        loadDetail={(id) => client.getEventDetail(id)}
-        onClose={() => setInspectedEventId(null)}
+        eventId={inspected?.eventId ?? null}
+        deliveryId={inspected?.deliveryId ?? null}
+        loadDetail={(eventId, deliveryId) => client.getEventDetail(eventId, deliveryId)}
+        onClose={() => setInspected(null)}
         onReplayDelivery={handleReplaySingle}
       />
 

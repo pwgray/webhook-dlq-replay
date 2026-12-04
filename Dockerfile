@@ -2,10 +2,11 @@
 
 FROM node:22-alpine AS base
 WORKDIR /app
-ENV NODE_ENV=production
 
+# Install everything, including devDependencies (TypeScript) needed for the build.
+# NODE_ENV is deliberately NOT production here: npm ci would skip devDependencies.
 FROM base AS deps
-COPY package.json package-lock.json* ./
+COPY package.json package-lock.json ./
 RUN npm ci
 
 FROM deps AS build
@@ -14,6 +15,7 @@ COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
 FROM base AS runtime
+ENV NODE_ENV=production
 RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 
 COPY --from=build /app/node_modules ./node_modules

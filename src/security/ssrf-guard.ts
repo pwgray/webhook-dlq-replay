@@ -1,3 +1,4 @@
+import dnsCallback, { type LookupAddress } from "node:dns";
 import dns from "node:dns/promises";
 import net from "node:net";
 
@@ -54,10 +55,11 @@ export function isBlockedIpAddress(ip: string, allowLoopback = false): boolean {
 
 export async function assertSafeDestinationUrl(
   rawUrl: string,
-  options: { allowHttp?: boolean; allowLoopback?: boolean } = {}
+  options: { allowHttp?: boolean; allowLoopback?: boolean; resolveHostnames?: boolean } = {}
 ): Promise<URL> {
   const allowHttp = options.allowHttp ?? false;
   const allowLoopback = options.allowLoopback ?? false;
+  const resolveHostnames = options.resolveHostnames ?? true;
 
   let parsed: URL;
   try {
@@ -102,6 +104,12 @@ export async function assertSafeDestinationUrl(
     return parsed;
   }
 
+  // At send time the caller connects through createGuardedLookup(), which checks the
+  // addresses actually used for the connection, so a pre-flight lookup adds nothing.
+  if (!resolveHostnames) {
+    return parsed;
+  }
+
   let resolved: Array<{ address: string }>;
   try {
     resolved = await dns.lookup(hostname, { all: true, verbatim: true });
@@ -129,4 +137,46 @@ export async function assertSafeDestinationUrl(
   }
 
   return parsed;
+}
+
+export type LookupLike = (
+  hostname: string,
+  options: { all: true; family?: number },
+  callback: (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void
+) => void;
+
+/**
+ * A `lookup` function for http/https/net that rejects blocked addresses at connect time.
+ *
+ * Checking a hostname with one DNS lookup and then connecting with a second lookup leaves a
+ * DNS-rebinding gap: the name can resolve to a public IP for the check and to a private or
+ * metadata IP (e.g. 169.254.169.254) for the connection. Validating inside the lookup that
+ * the socket itself uses closes that gap, because the checked address is the one connected to.
+ */
+export function createGuardedLookup(
+  allowLoopback: boolean,
+  resolver: LookupLike = (hostname, options, callback) => {
+    dnsCallback.lookup(hostname, options, callback);
+  }
+): net.LookupFunction {
+  return ((hostname: string, options: dnsCallback.LookupOptions, callback: Function) => {
+    resolver(hostname, { all: true, family: options.family as number | undefined }, (err, addresses) => {
+      if (err) return callback(err);
+      if (!addresses || addresses.length === 0) {
+        return callback(
+          new DestinationUrlError("INVALID_TARGET_URL", "Destination hostname returned no addresses.")
+        );
+      }
+      if (addresses.some((a) => isBlockedIpAddress(a.address, allowLoopback))) {
+        return callback(
+          new DestinationUrlError(
+            "BLOCKED_DESTINATION_HOST",
+            "Destination resolves to a blocked or private IP address."
+          )
+        );
+      }
+      if (options.all) return callback(null, addresses);
+      return callback(null, addresses[0].address, addresses[0].family);
+    });
+  }) as net.LookupFunction;
 }

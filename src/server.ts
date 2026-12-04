@@ -122,6 +122,7 @@ export async function main(): Promise<void> {
     alertCooldownMinutes: 30,
   });
 
+  let workerRuns: Promise<void>[] = [];
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
@@ -134,6 +135,9 @@ export async function main(): Promise<void> {
       for (const worker of workers) {
         worker.stop();
       }
+      // Let in-flight deliveries record their outcomes before the pool closes, so they
+      // aren't left half-done in DELIVERING.
+      await Promise.all(workerRuns);
     }
 
     await server.close();
@@ -149,9 +153,7 @@ export async function main(): Promise<void> {
   if (config.workerConcurrency > 0) {
     circuitRecoveryJob.start();
     maintenanceJob.start();
-    for (const worker of workers) {
-      void worker.start();
-    }
+    workerRuns = workers.map((worker) => worker.start());
   }
 }
 

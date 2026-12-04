@@ -49,10 +49,22 @@ export class MaintenanceJob {
 
   start(): void {
     if (this.timer) return;
-    void this.runTick();
+    void this.safeTick();
     this.timer = setInterval(() => {
-      void this.runTick();
+      void this.safeTick();
     }, this.pollIntervalMs);
+  }
+
+  /**
+   * Runs one tick from the timer. Errors are logged, never rethrown: an unhandled rejection
+   * here (Slack down, a database blip) would crash the whole process on Node 15+.
+   */
+  private async safeTick(): Promise<void> {
+    try {
+      await this.runTick();
+    } catch (err) {
+      console.error("[maintenance] tick failed:", err);
+    }
   }
 
   stop(): void {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { eventDetailPath } from "./dlqUrls";
 
 export type DeliveryState =
   | "QUEUED"
@@ -102,8 +103,8 @@ export function createDlqClient(baseUrl: string, apiKey: string) {
       return res.json();
     },
 
-    async getEventDetail(eventId: string): Promise<EventDetailResponse> {
-      const res = await fetch(`${baseUrl}/v1/events/${eventId}`, { headers });
+    async getEventDetail(eventId: string, deliveryId: string): Promise<EventDetailResponse> {
+      const res = await fetch(`${baseUrl}${eventDetailPath(eventId, deliveryId)}`, { headers });
       if (!res.ok) throw new Error(`Failed to load event detail (${res.status})`);
       return res.json();
     },
